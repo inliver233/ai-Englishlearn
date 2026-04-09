@@ -583,7 +583,85 @@ export class AIService {
     const response = await callAI(messages, undefined, 4500);
     const result = extractJson(response);
 
-    return result;
+    // 字段映射：把 AI 返回的旧字段结构映射为前端 ReviewEssayOutputSchema 期望的结构
+    const toBand = (v: any): number => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return 0;
+      // 限制到 0-9，保留 0.5 精度
+      return Math.max(0, Math.min(9, Math.round(n * 2) / 2));
+    };
+
+    const rawScores = result.scores || {};
+    const taskResponse = toBand(rawScores.taskResponse ?? rawScores.tr);
+    const coherenceCohesion = toBand(rawScores.coherenceCohesion ?? rawScores.cc);
+    const lexicalResource = toBand(rawScores.lexicalResource ?? rawScores.lr);
+    const grammaticalRangeAccuracy = toBand(
+      rawScores.grammaticalRangeAccuracy ?? rawScores.gra
+    );
+    const overallBand = toBand(
+      rawScores.overallBand ?? rawScores.overall ??
+      (taskResponse + coherenceCohesion + lexicalResource + grammaticalRangeAccuracy) / 4
+    );
+
+    const validCefr = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
+    const cefrRaw = String(rawScores.cefr || '').toUpperCase();
+    const cefr = validCefr.includes(cefrRaw) ? cefrRaw : 'B1';
+
+    const issueCategoryMap: Record<string, string> = {
+      grammar: 'grammar',
+      spelling: 'spelling',
+      vocabulary: 'word_choice',
+      word_choice: 'word_choice',
+      logic: 'coherence',
+      coherence: 'coherence',
+      task_response: 'task_response',
+      punctuation: 'punctuation',
+      style: 'style',
+    };
+
+    const issues = Array.isArray(result.issues)
+      ? result.issues.map((iss: any) => ({
+          category: issueCategoryMap[String(iss.category || iss.type || '').toLowerCase()] || 'other',
+          original: iss.original || undefined,
+          suggestion: iss.suggestion || iss.corrected || '',
+          explanationZh: iss.explanationZh || iss.message || '',
+          exampleEn: iss.exampleEn || undefined,
+          exampleZh: iss.exampleZh || undefined,
+          severity: (['low', 'medium', 'high'].includes(iss.severity) ? iss.severity : undefined),
+        }))
+      : [];
+
+    const beforeAfter = Array.isArray(result.beforeAfter)
+      ? result.beforeAfter
+      : Array.isArray(result.keyChanges)
+      ? result.keyChanges.map((kc: any) => ({
+          before: kc.before || '',
+          after: kc.after || '',
+          reasonZh: kc.reasonZh || kc.explanation || undefined,
+        }))
+      : [];
+
+    return {
+      kind: 'ielts_task2_review',
+      overallBand,
+      scores: {
+        taskResponse,
+        coherenceCohesion,
+        lexicalResource,
+        grammaticalRangeAccuracy,
+        overallBand,
+      },
+      level: {
+        cefr,
+        commentZh: result.level?.commentZh || undefined,
+      },
+      summaryZh: result.summaryZh || `总分 ${overallBand}，CEFR ${cefr}。已完成详细批改，请查看问题清单与修订版。`,
+      strengthsZh: Array.isArray(result.strengthsZh) ? result.strengthsZh : undefined,
+      weaknessesZh: Array.isArray(result.weaknessesZh) ? result.weaknessesZh : undefined,
+      issues,
+      beforeAfter: beforeAfter.length > 0 ? beforeAfter : undefined,
+      revisedTextEn: result.revisedTextEn || '',
+    };
   }
 
   // 文章分析
@@ -650,7 +728,131 @@ ${generateQuestions ? '请生成 5 道中国考试风格的选择题。' : ''}`,
     const response = await callAI(messages, undefined, 4500);
     const result = extractJson(response);
 
-    return result;
+    // 字段映射：把 AI 返回结构映射为前端 StudyArticleOutputSchema 期望的结构
+    const rawStructure = result.structure || {};
+    const rawParagraphs = Array.isArray(rawStructure.paragraphs) ? rawStructure.paragraphs : [];
+    const paragraphs = rawParagraphs.map((p: any, idx: number) => ({
+      index: typeof p.index === 'number' && p.index > 0 ? p.index : idx + 1,
+      mainIdeaZh: p.mainIdeaZh || p.mainIdea || '',
+      roleZh: p.roleZh || p.role || undefined,
+      logicToPrevZh: p.logicToPrevZh || p.relationToPrevious || undefined,
+    }));
+
+    // 关系 relations: 从 paragraphs 的 logicToPrevZh 推断
+    const relations = paragraphs
+      .slice(1)
+      .map((p: any, i: number) =>
+        p.logicToPrevZh
+          ? { from: i + 1, to: i + 2, relationZh: p.logicToPrevZh }
+          : null
+      )
+      .filter(Boolean);
+
+    const structure = {
+      overallMainIdeaZh:
+        rawStructure.overallMainIdeaZh ||
+        rawStructure.mainIdea ||
+        paragraphs[0]?.mainIdeaZh ||
+        '（AI 未提供整体主旨）',
+      outlineZh: rawStructure.outlineZh || undefined,
+      paragraphs: paragraphs.length > 0 ? paragraphs : [{ index: 1, mainIdeaZh: '（无）' }],
+      relations: relations.length > 0 ? relations : undefined,
+    };
+
+    const rawSyntax = result.syntax || {};
+    const rawHighlights = Array.isArray(rawSyntax.highlights) ? rawSyntax.highlights : [];
+    const highlights = rawHighlights.map((h: any) => ({
+      sentenceEn: h.sentenceEn || h.sentence || '',
+      pointsZh: Array.isArray(h.pointsZh)
+        ? h.pointsZh
+        : (typeof h.analysis === 'string' ? [h.analysis] : (typeof h.pointsZh === 'string' ? [h.pointsZh] : ['（无分析）'])),
+    })).filter((h: any) => h.sentenceEn);
+
+    const syntax = {
+      overviewZh: rawSyntax.overviewZh || rawSyntax.overview || '（AI 未提供整体句法概述）',
+      highlights: highlights.length > 0 ? highlights : undefined,
+    };
+
+    const rawHard = Array.isArray(result.hardSentences)
+      ? result.hardSentences
+      : Array.isArray(result.difficultSentences)
+      ? result.difficultSentences
+      : [];
+    const hardSentences = rawHard.map((s: any) => ({
+      originalEn: s.originalEn || s.original || '',
+      translationZh: s.translationZh || undefined,
+      coreStructureEn: s.coreStructureEn || undefined,
+      tenseVoiceZh: s.tenseVoiceZh || undefined,
+      clauses: Array.isArray(s.clauses) ? s.clauses : undefined,
+      explanationZh: s.explanationZh || s.breakdown || undefined,
+      simplifiedEn: s.simplifiedEn || s.simplified || undefined,
+      rebuiltEn: s.rebuiltEn || s.rewrite || undefined,
+    })).filter((s: any) => s.originalEn);
+
+    const rawKeywords = Array.isArray(result.keywords)
+      ? result.keywords
+      : Array.isArray(result.keyVocabulary)
+      ? result.keyVocabulary
+      : [];
+    const keywords = rawKeywords.map((k: any) => ({
+      term: k.term || k.word || '',
+      pos: k.pos || k.partOfSpeech || undefined,
+      meaningZh: k.meaningZh || k.meaning || '',
+      noteZh: k.noteZh || k.usage || undefined,
+      exampleEn: k.exampleEn || undefined,
+    })).filter((k: any) => k.term);
+
+    const phrases = Array.isArray(result.phrases)
+      ? result.phrases.map((ph: any) => ({
+          phrase: ph.phrase || '',
+          meaningZh: ph.meaningZh || ph.meaning || '',
+          noteZh: ph.noteZh || ph.note || undefined,
+          exampleEn: ph.exampleEn || undefined,
+        })).filter((ph: any) => ph.phrase)
+      : undefined;
+
+    // 问题：correctAnswer "A"/"B"/"C"/"D" → answerIndex 0-3
+    const letterToIndex = (letter: string): number => {
+      const m = String(letter || '').trim().toUpperCase().match(/^([A-D])/);
+      return m ? m[1].charCodeAt(0) - 65 : 0;
+    };
+
+    const rawQuestions = Array.isArray(result.questions) ? result.questions : [];
+    const questions = rawQuestions.map((q: any) => {
+      const options = Array.isArray(q.options) ? q.options.slice(0, 4) : [];
+      // 如果选项不足 4 个，补足
+      while (options.length < 4) options.push(`选项${options.length + 1}`);
+
+      let answerIndex = 0;
+      if (typeof q.answerIndex === 'number') {
+        answerIndex = q.answerIndex;
+      } else if (typeof q.correctAnswer === 'string') {
+        // 可能是字母 A/B/C/D 或直接是选项文本
+        const byLetter = letterToIndex(q.correctAnswer);
+        const byText = options.findIndex((o: string) => o === q.correctAnswer);
+        answerIndex = byText >= 0 ? byText : byLetter;
+      }
+      answerIndex = Math.max(0, Math.min(3, answerIndex));
+
+      return {
+        questionEn: q.questionEn || q.question || '',
+        options,
+        answerIndex,
+        analysisZh: q.analysisZh || q.explanation || '',
+        locate: q.locate || (q.location ? { quoteEn: q.location } : undefined),
+      };
+    }).filter((q: any) => q.questionEn);
+
+    return {
+      kind: 'article_study',
+      titleEn: result.titleEn || undefined,
+      structure,
+      syntax,
+      hardSentences,
+      keywords,
+      phrases,
+      questions: questions.length > 0 ? questions : undefined,
+    };
   }
 
   // 口语对话
