@@ -31,8 +31,8 @@ import { aiDebug } from "@/ai/debug";
 // 后端 API 基础 URL
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000";
 
-// AI 请求超时时间（2 分钟）
-const AI_TIMEOUT_MS = 120000;
+// AI 请求超时时间（4 分钟，兼容慢速模型如 Kimi k2.5）
+const AI_TIMEOUT_MS = 240000;
 
 // 带超时的 fetch
 async function fetchWithTimeout(

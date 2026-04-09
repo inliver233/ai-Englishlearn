@@ -1,5 +1,7 @@
 // API 客户端配置
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+// 默认使用相对路径 /backend-api，由 Next.js dev server 的 rewrites 转发到后端
+// 避免浏览器直接访问 localhost:4000 被系统代理 (clash/v2ray) 拦截
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || '/backend-api';
 
 // 存储 key
 const TOKEN_KEY = 'lexi-auth-token';
@@ -387,8 +389,8 @@ export interface ArticleStudyResult {
   }>;
 }
 
-// AI 请求超时时间（2 分钟）
-const AI_TIMEOUT_MS = 120000;
+// AI 请求超时时间（4 分钟，兼容慢速模型如 Kimi k2.5）
+const AI_TIMEOUT_MS = 240000;
 
 export const aiApi = {
   define: (term: string) =>

@@ -1,10 +1,85 @@
 import { z } from 'zod';
 
-// Kimi/OpenAI 配置
-const API_KEY = process.env.OPENAI_API_KEY || '';
-const BASE_URL = process.env.OPENAI_BASE_URL || 'https://api.kimi.com/coding/';
-const MODEL = process.env.OPENAI_MODEL || 'kimi-k2.5';
-const TIMEOUT_MS = parseInt(process.env.AI_TIMEOUT_MS || '120000');
+// Kimi/OpenAI/Anthropic 配置（兼容 OPENAI_* 与 ANTHROPIC_* 命名）
+const API_KEY = process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY || '';
+const RAW_BASE_URL = process.env.OPENAI_BASE_URL || process.env.ANTHROPIC_BASE_URL || 'https://api.kimi.com/coding/';
+// 确保以 / 结尾，避免 URL 拼接错误
+const BASE_URL = RAW_BASE_URL.endsWith('/') ? RAW_BASE_URL : RAW_BASE_URL + '/';
+const MODEL = process.env.OPENAI_MODEL || process.env.ANTHROPIC_MODEL || 'kimi-k2.5';
+// 单次调用超时：默认 180 秒（Kimi k2.5 生成长内容比较慢）
+const TIMEOUT_MS = parseInt(
+  process.env.AI_TIMEOUT_MS || process.env.AI_TIMEOUT_MS_COMPLEX || '180000'
+);
+// 最大重试次数：默认 0（Kimi 慢不是瞬时错误，重试只会让前端更快超时）
+const MAX_RETRIES = parseInt(process.env.AI_MAX_RETRIES || '0');
+
+// 协议选择：AI_PROVIDER=anthropic 或设置了 ANTHROPIC_API_KEY 则走 Anthropic 格式
+const IS_ANTHROPIC =
+  (process.env.AI_PROVIDER || '').toLowerCase() === 'anthropic' ||
+  !!process.env.ANTHROPIC_API_KEY;
+
+// Claude 在 JSON 字符串内部经常误用未转义的英文双引号，给含 JSON 的 system 追加规则
+const JSON_QUOTE_HINT = `
+
+**严格的 JSON 输出规则（非常重要）**：
+1. 必须返回合法的 JSON，可以被 JSON.parse() 直接解析。
+2. 字符串值内部如果需要引用任何内容，一律使用中文全角引号「」或单引号 ' ，**禁止使用英文双引号** " 。
+3. 不要在字符串值内部使用反斜杠以外的转义序列。
+4. 不要在 JSON 末尾或对象/数组末尾添加尾逗号。
+5. 只输出 JSON 本体，可选地包裹在 \`\`\`json ... \`\`\` 代码块中，不要在 JSON 前后添加任何解释文字。`;
+
+// 将 OpenAI 风格 messages 转成 Anthropic 风格 { system, messages }
+function convertMessagesToAnthropic(openaiMessages: any[]): {
+  system: string | undefined;
+  messages: any[];
+} {
+  let system: string | undefined;
+  const messages: any[] = [];
+
+  for (const msg of openaiMessages) {
+    if (msg.role === 'system') {
+      let sys = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+      // 如果 system 要求返回 JSON，追加严格引号规则
+      if (/JSON/i.test(sys) || /\{[\s\S]*:/m.test(sys)) {
+        sys += JSON_QUOTE_HINT;
+      }
+      system = sys;
+      continue;
+    }
+
+    // 处理多模态内容
+    if (Array.isArray(msg.content)) {
+      const content = msg.content.map((part: any) => {
+        if (part.type === 'text') {
+          return { type: 'text', text: part.text };
+        }
+        if (part.type === 'image_url') {
+          const url: string = part.image_url?.url || '';
+          // data URI 格式: data:image/jpeg;base64,XXX
+          const match = url.match(/^data:([^;]+);base64,(.+)$/);
+          if (match) {
+            return {
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: match[1],
+                data: match[2],
+              },
+            };
+          }
+          // 外链图片 Anthropic 不支持，退化成文字说明
+          return { type: 'text', text: `[image: ${url}]` };
+        }
+        return part;
+      });
+      messages.push({ role: msg.role, content });
+    } else {
+      messages.push({ role: msg.role, content: msg.content });
+    }
+  }
+
+  return { system, messages };
+}
 
 // 带超时的 fetch 函数
 async function fetchWithTimeout(
@@ -31,28 +106,54 @@ async function callAI(
   messages: any[],
   responseFormat?: { type: string },
   maxTokens: number = 4000,
-  retries: number = 2
+  retries: number = MAX_RETRIES
 ): Promise<string> {
-  const url = `${BASE_URL}chat/completions`;
+  const url = IS_ANTHROPIC
+    ? `${BASE_URL}v1/messages`
+    : `${BASE_URL}chat/completions`;
   let lastError: Error | undefined;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
+      let requestBody: any;
+      let requestHeaders: Record<string, string>;
+
+      if (IS_ANTHROPIC) {
+        const { system, messages: anthropicMessages } = convertMessagesToAnthropic(messages);
+        requestBody = {
+          model: MODEL,
+          max_tokens: maxTokens,
+          ...(system && { system }),
+          messages: anthropicMessages,
+          temperature: 0.7,
+        };
+        requestHeaders = {
+          'Content-Type': 'application/json',
+          'x-api-key': API_KEY,
+          'anthropic-version': '2023-06-01',
+          // 部分中转站同时接受 Bearer
+          'Authorization': `Bearer ${API_KEY}`,
+        };
+      } else {
+        requestBody = {
+          model: MODEL,
+          messages,
+          temperature: 0.7,
+          max_tokens: maxTokens,
+          ...(responseFormat && { response_format: responseFormat }),
+        };
+        requestHeaders = {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${API_KEY}`,
+        };
+      }
+
       const response = await fetchWithTimeout(
         url,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${API_KEY}`,
-          },
-          body: JSON.stringify({
-            model: MODEL,
-            messages,
-            temperature: 0.7,
-            max_tokens: maxTokens,
-            ...(responseFormat && { response_format: responseFormat }),
-          }),
+          headers: requestHeaders,
+          body: JSON.stringify(requestBody),
         },
         TIMEOUT_MS
       );
@@ -63,7 +164,15 @@ async function callAI(
       }
 
       const data: any = await response.json();
-      const content = data.choices[0]?.message?.content;
+      let content: string | undefined;
+
+      if (IS_ANTHROPIC) {
+        // Anthropic 返回: { content: [{ type: 'text', text: '...' }] }
+        content = data.content?.[0]?.text;
+      } else {
+        // OpenAI 返回: { choices: [{ message: { content: '...' } }] }
+        content = data.choices?.[0]?.message?.content;
+      }
 
       if (!content) {
         throw new Error('AI 返回空内容');
@@ -104,31 +213,54 @@ async function callAI(
   throw lastError || new Error('AI 请求失败');
 }
 
+// 尝试修复常见 JSON 问题
+function tryFixJson(text: string): string {
+  let fixed = text;
+  // 去掉行尾单行注释
+  fixed = fixed.replace(/\/\/[^\n]*/g, '');
+  // 去掉多行注释
+  fixed = fixed.replace(/\/\*[\s\S]*?\*\//g, '');
+  // 去掉对象/数组结尾的尾逗号：, } 或 , ]
+  fixed = fixed.replace(/,(\s*[}\]])/g, '$1');
+  // 替换中文全角引号为转义的英文引号（仅在字符串值内，保守起见只替换成 \u201c/\u201d 的纯字面）
+  // 注意：中文引号本身在 JSON 字符串里是合法的 Unicode，但 Claude 可能在字符串里直接写英文双引号导致断字符串
+  return fixed;
+}
+
 // JSON 提取工具
 function extractJson(text: string): any {
-  // 尝试直接解析
-  try {
-    return JSON.parse(text);
-  } catch {
-    // 尝试从代码块中提取
-    const match = text.match(/```(?:json)?\s*([\s\S]*?)```/);
-    if (match) {
-      try {
-        return JSON.parse(match[1]);
-      } catch {
-        // ignore
-      }
-    }
-    // 尝试从文本中提取 JSON 对象
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      try {
-        return JSON.parse(jsonMatch[0]);
-      } catch {
-        // ignore
-      }
-    }
+  const attempts: string[] = [];
+
+  // 1. 直接解析
+  attempts.push(text);
+
+  // 2. 从 ```json ... ``` 代码块中提取
+  const codeBlockMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (codeBlockMatch) {
+    attempts.push(codeBlockMatch[1]);
   }
+
+  // 3. 从第一个 { 到最后一个 } 切出来
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    attempts.push(text.substring(firstBrace, lastBrace + 1));
+  }
+
+  for (const raw of attempts) {
+    // 先尝试原始解析
+    try {
+      return JSON.parse(raw);
+    } catch {}
+    // 再尝试修复后解析
+    try {
+      return JSON.parse(tryFixJson(raw));
+    } catch {}
+  }
+
+  console.error('[AI] 无法解析 JSON，原始响应长度=', text.length);
+  console.error('[AI] 前 2000 字符：\n', text.slice(0, 2000));
+  console.error('[AI] 后 1000 字符：\n', text.slice(-1000));
   throw new Error('无法从响应中提取 JSON');
 }
 
@@ -276,6 +408,88 @@ export class AIService {
     if (!result.questions || !Array.isArray(result.questions)) {
       throw new Error('AI 返回格式不正确');
     }
+
+    // 字段映射：把 AI 返回的字段转成前端 practice-view.tsx 期望的结构
+    // 前端需要：mcq -> answerIndex(number); fill_blank -> acceptableAnswers[]; reorder -> parts[] + correctOrder[]
+    const shuffleArray = <T,>(arr: T[]): T[] => {
+      const a = [...arr];
+      for (let i = a.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [a[i], a[j]] = [a[j], a[i]];
+      }
+      return a;
+    };
+
+    result.questions = result.questions.map((q: any) => {
+      const base = {
+        type: q.type,
+        targetWord: q.targetWord || '',
+        promptZh: q.promptZh,
+        promptEn: q.promptEn || '',
+        explanation: q.explanation || q.analysis || '',
+        analysis: q.analysis || q.explanation || '',
+        grammar: q.grammar || '',
+        usage: q.usage || '',
+      };
+
+      if (q.type === 'mcq') {
+        const options: string[] = Array.isArray(q.options) ? q.options : [];
+        let answerIndex = options.findIndex((o) => o === q.correctAnswer || o === q.answer);
+        if (answerIndex < 0) answerIndex = 0;
+        return { ...base, options, answerIndex };
+      }
+
+      if (q.type === 'fill_blank') {
+        const ans = q.correctAnswer || q.answer || '';
+        const acceptableAnswers = Array.isArray(q.acceptableAnswers) && q.acceptableAnswers.length > 0
+          ? q.acceptableAnswers
+          : [ans].filter(Boolean);
+        return { ...base, acceptableAnswers };
+      }
+
+      if (q.type === 'reorder') {
+        // 取正确答案切词作为"正确序列"
+        const correctSentence: string = q.correctAnswer || q.answer || '';
+        const correctWords = correctSentence.split(/\s+/).filter(Boolean);
+
+        // fragments 作为 parts；如果 AI 没给或长度不对，就用正确序列打乱
+        let parts: string[] = Array.isArray(q.fragments) && q.fragments.length >= 4
+          ? q.fragments
+          : shuffleArray(correctWords);
+
+        if (parts.length < 4 && correctWords.length >= 4) {
+          parts = shuffleArray(correctWords);
+        }
+
+        // correctOrder: correctWords 中每个词在 parts 里的位置
+        const usedIndices = new Set<number>();
+        const correctOrder: number[] = correctWords.map((cw) => {
+          for (let i = 0; i < parts.length; i++) {
+            if (!usedIndices.has(i) && parts[i] === cw) {
+              usedIndices.add(i);
+              return i;
+            }
+          }
+          // 找不到对应词则退化为顺序索引
+          return -1;
+        });
+
+        // 如果 correctOrder 有 -1 说明切词不对应，退化：用 parts 顺序
+        if (correctOrder.some((i) => i < 0) || correctOrder.length < 4) {
+          // 强制用 parts 本身为正确顺序（先让前端不崩）
+          const fallbackParts = parts.length >= 4 ? parts : [...parts, ...Array(4 - parts.length).fill('')];
+          return {
+            ...base,
+            parts: fallbackParts,
+            correctOrder: fallbackParts.map((_, i) => i),
+          };
+        }
+
+        return { ...base, parts, correctOrder };
+      }
+
+      return q;
+    });
 
     return result;
   }

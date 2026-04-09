@@ -18,6 +18,22 @@ export function PwaClient() {
 
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
+
+    // 开发环境：主动注销已有 Service Worker 并清缓存，避免开发时出现 Offline 误伤
+    if (process.env.NODE_ENV !== "production") {
+      navigator.serviceWorker.getRegistrations?.().then((regs) => {
+        regs.forEach((r) => r.unregister().catch(() => {}));
+      }).catch(() => {});
+      if (typeof caches !== "undefined" && caches?.keys) {
+        caches.keys().then((keys) => {
+          keys.forEach((k) => {
+            if (k.startsWith("lexicapture-")) caches.delete(k).catch(() => {});
+          });
+        }).catch(() => {});
+      }
+      return;
+    }
+
     void navigator.serviceWorker.register("/sw.js").catch(() => {
       // Best-effort only.
     });
